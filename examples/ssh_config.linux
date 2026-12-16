@@ -10,6 +10,7 @@ Host command-work
     StrictHostKeyChecking yes
     ControlMaster no
     ControlPath none
+    ServerAliveInterval 0
     RequestTTY force
     RemoteCommand none
     #!! EnableTrzsz no

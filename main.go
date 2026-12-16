@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -27,6 +28,13 @@ import (
 
 type target struct {
 	Command []string `json:"command"`
+	logger  *log.Logger
+}
+
+func (t target) debugf(format string, args ...any) {
+	if t.logger != nil {
+		t.logger.Printf(format, args...)
+	}
 }
 
 type config struct {
@@ -66,6 +74,8 @@ func run() error {
 	stdio := fs.Bool("stdio", false, "serve one SSH connection over stdin/stdout; no listening socket")
 	noClientAuth := fs.Bool("no-client-auth", false, "skip client key authentication (requires private --stdio transport)")
 	check := fs.Bool("check", false, "validate configuration without starting a session")
+	debug := fs.Bool("debug", false, "report transport lifecycle on stderr without terminal contents")
+	debugLog := fs.String("debug-log", "", "append lifecycle diagnostics to a private file instead of the terminal")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return err
 	}
@@ -92,7 +102,20 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
-	return serve(ctx, &stdioConn{os.Stdin, os.Stdout}, scfg, cfg.Targets[*name])
+	selected := cfg.Targets[*name]
+	if *debug || *debugLog != "" {
+		writer := os.Stderr
+		if *debugLog != "" {
+			file, err := os.OpenFile(*debugLog, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+			if err != nil {
+				return fmt.Errorf("open diagnostic log: %w", err)
+			}
+			defer file.Close()
+			writer = file
+		}
+		selected.logger = log.New(writer, fmt.Sprintf("ssh-command-adapter[%d]: ", os.Getpid()), log.LstdFlags)
+	}
+	return serve(ctx, &stdioConn{os.Stdin, os.Stdout}, scfg, selected)
 }
 
 func readConfig(path string) (*config, error) {
@@ -311,6 +334,7 @@ func initializeMode(dir string, noClientAuth bool) error {
     StrictHostKeyChecking yes
     ControlMaster no
     ControlPath none
+    ServerAliveInterval 0
     RequestTTY force
     RemoteCommand none
     #!! EnableTrzsz no

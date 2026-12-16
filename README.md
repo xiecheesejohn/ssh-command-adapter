@@ -170,6 +170,55 @@ adapter; the gateway CLI handles destination identity. See the
 tssh's automatic second-login directives; this remains an interactive adapter,
 not a general-purpose replacement for SSH exec or forwarding.
 
+### Run one command through a gateway
+
+The optional [client helper](scripts/tssh_exec.py) opens a gateway PTY and
+submits a second-hop `ssh -T` command. The Go adapter continues to reject SSH
+`exec` requests. Its installation and interactive behavior stay unchanged.
+
+1. Configure a gateway-only SSH alias as above. Confirm the gateway supports
+   a shell-quoted `ssh -T user@host command` and that destination login works
+   without typing into the session. Use a trusted gateway with host verification.
+2. Copy [the example profile](examples/exec.example.json) outside the checkout
+   to `~/.config/ssh-command-adapter/exec.json` (or under `$XDG_CONFIG_HOME`).
+   Use the exact gateway alias as the key. Set `prompt` to a distinctive,
+   literal gateway prompt on its own line. Set `host` and `user` to the
+   destination's actual hostname and login name. A mismatch stops execution.
+3. From the checkout, use the helper directly or opt into the shell alias.
+
+```sh
+scripts/tssh-with-exec --exec command-shell 'hostname && id -un'
+scripts/tssh-with-exec --exec --timeout 30 command-shell 'df -h | head'
+scripts/tssh-with-exec --exec --client ssh command-shell printf '%s\n' 'a b'
+
+# Optional in an interactive Bash or Zsh session
+adapter_runner="$PWD/scripts/tssh-with-exec"
+alias tssh='"$adapter_runner"'
+tssh --exec command-shell 'pwd'
+```
+
+Keep the wrapper's filename and leave the original `tssh` on PATH. The
+wrapper forwards other arguments unchanged. In scripts, call the wrapper
+by path or run `python3 scripts/tssh_exec.py command-shell 'pwd'`.
+Use `--config FILE` for a different private profile and `-F FILE` for
+the outer SSH config. Put options before the alias.
+
+The helper requires Python 3.8+ locally and Python 3.8+ and Bash on the
+destination. It disables tssh's automatic login sequence for this call only.
+The destination checks its hostname and effective user before launching Bash.
+This check catches routing mistakes. The gateway still handles authentication
+and SSH host trust. Command text is visible to the gateway and may appear in
+history, audit logs and process arguments. Keep secrets out of it.
+
+One argument is a Bash command. Multiple arguments are quoted individually.
+Input is closed. The encoded request must fit on one line of at most 16,000
+bytes, including the helper. The gateway may impose a smaller limit.
+Output streams and the remote exit code are returned separately. Login has a
+60-second deadline. Commands default to 180 seconds. A timeout returns 124,
+and a missing or invalid result returns 255. These codes can also come from
+the command. If a connection drops, check whether the command took effect
+before retrying a write.
+
 ### Optional: omit local client key authentication
 
 Since `--stdio` uses private pipes between the SSH client and its own adapter
@@ -236,7 +285,13 @@ not every third-party file-transfer implementation.
 - Input/output, command arguments, environment, and destination credentials are
   not logged. Only `LANG`, `LC_ALL`, and `LC_CTYPE` SSH environment requests are
   accepted; the child inherits the local environment, except stale SSH/tmux
-  session identifiers and `TERM` (set from the PTY request).
+  session identifiers and `TERM` (set from the PTY request). The local
+  `SSH_AUTH_SOCK` is retained so a configured SSH command can use the user's
+  existing local agent; incoming SSH agent forwarding remains unsupported.
+- Unspecified zero PTY dimensions are ignored, following
+  [RFC 4254 section 6.2](https://www.rfc-editor.org/rfc/rfc4254#section-6.2).
+  Initial unknown character dimensions default to 80 columns and 24 rows;
+  partial resize requests retain the other existing dimensions.
 - The child gets a fresh controlling PTY. Terminal modes requested by the SSH
   client are intentionally replaced with raw mode to avoid double echo, CRLF
   conversion, and binary corruption. This is primarily for terminal clients.
@@ -244,18 +299,80 @@ not every third-party file-transfer implementation.
   then SIGKILL after two seconds if needed. This cleans up the local client; it
   does not promise to terminate a persistent session on a destination server.
 
+## Vim and terminal-type compatibility
+
+The adapter forwards the SSH client's requested terminal type. Inside tmux this
+is commonly `tmux-256color`. Vim error `E437: terminal capability "cm" required`
+means Vim could not obtain the required cursor-positioning capability. A successful
+`tput colors` result alone does not establish that Vim's terminal description is
+complete. Try `TERM=xterm-256color vim file.txt` in the destination session.
+
+To use a compatible terminal type for one profile, prefix its configured command
+with `env`, preserving the existing executable and arguments:
+
+```json
+{
+  "command": ["/usr/bin/env", "TERM=xterm-256color", "/usr/bin/ssh", "-tt", "user@server.example.com"]
+}
+```
+
+This changes only that child process's environment. For automated second-hop
+login, use `ExpectSendText1 TERM=xterm-256color ssh user@server.example.com\r`.
+Reconnect after changing the profile. If Vim still reports the error, inspect its
+remote configuration and the termcap/terminfo database it uses.
+
+Shell startup files can also use `TERM` to decide whether to enable `dircolors`
+and `ls --color=auto`. Changing `TERM` for one Vim invocation does not rerun shell
+startup or create an `ls` alias in the existing session. Compare `type ls` after
+reconnecting; do not infer shell initialization behavior from ANSI colors alone.
+
+## Keepalives and disconnect diagnostics
+
+Generated configurations set `ServerAliveInterval 0` for the local stdio
+connection. Keep this before broader `Host *` defaults. In tssh 0.1.26, the
+`ProxyCommand` transport does not refresh the keepalive receive timestamp, so it
+can report a keepalive timeout even while the adapter is replying and forwarding
+terminal output. This setting disables that local timer; process or pipe closure
+still ends the connection. It does not disable keepalives inside the configured
+command or a second-hop SSH client.
+
+The adapter answers `keepalive@openssh.com` requests from the outer SSH client.
+These keepalives cover only the client-to-local-adapter connection; they do not
+reach the configured command's network connection or a second-hop SSH session.
+The adapter has no idle-disconnect timer. Configure keepalives separately on
+each network SSH client, for example:
+
+```sh
+ssh -o ServerAliveInterval=20 -o ServerAliveCountMax=5 user@server.example.com
+```
+
+For a command wrapping SSH,
+use its documented option forwarding. Keepalives do not prevent server-enforced
+session expiry. Do not inject terminal keystrokes as a substitute for keepalives.
+
+Add `--debug-log '/absolute/path/diagnostics.log'` to the adapter's ProxyCommand
+arguments for lifecycle diagnostics. The parent directory must exist. New log
+files are created with mode 0600 and appended to; process IDs distinguish
+connections. Check permissions before reusing an existing file. Logs include
+exit codes, signals, byte counts, local keepalive replies and error categories.
+The adapter omits error text supplied by peers, terminal contents, command
+arguments, environment variables and credentials. Remove the option after
+investigation to disable logging. `--debug` instead writes diagnostics to stderr;
+prefer a file while using interactive applications to avoid disrupting their UI.
+
 ## Tests
 
 ```sh
 go test -race -timeout 90s ./...
 go vet ./...
 go build -trimpath -o bin/ssh-command-adapter .
-python3 scripts/smoke_clients.py
+python3 scripts/smoke_clients.py --diagnostics
 ```
 
 Integration tests use local Unix socket pairs and synthetic terminal processes.
-They cover initial dimensions, repeated resize notifications, all 256 byte
-values, exit/output draining, disconnect cleanup, key/target authentication,
+They cover initial/unspecified dimensions, partial and repeated resize
+notifications, all 256 byte values, multi-megabyte paste integrity, local-agent
+environment preservation, exit/output draining, disconnect cleanup, key/target authentication,
 unsupported request rejection, and non-destructive initialization. No real
 hosts, credentials, vendor binaries, or destination accounts are needed.
 The optional Python smoke test checks installed OpenSSH/tssh clients against a
