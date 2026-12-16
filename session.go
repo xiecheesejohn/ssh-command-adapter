@@ -20,6 +20,29 @@ import (
 	"golang.org/x/term"
 )
 
+// Peer-supplied disconnect messages and local errors can contain private text.
+// Keep the diagnostic vocabulary fixed, including for wrapped errors.
+func diagnosticResult(err error) string {
+	var exited *exec.ExitError
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.Is(err, io.EOF):
+		return "eof"
+	case errors.Is(err, net.ErrClosed), errors.Is(err, os.ErrClosed):
+		return "closed"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.As(err, &exited):
+		if status, ok := exited.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			return fmt.Sprintf("signal-%d", status.Signal())
+		}
+		return fmt.Sprintf("exit-%d", exited.ExitCode())
+	default:
+		return "error"
+	}
+}
+
 func serve(ctx context.Context, raw net.Conn, cfg *ssh.ServerConfig, target target) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -33,7 +56,11 @@ func serve(ctx context.Context, raw net.Conn, cfg *ssh.ServerConfig, target targ
 	defer conn.Close()
 	go func() {
 		for req := range requests {
-			_ = req.Reply(req.Type == "keepalive@openssh.com" || req.Type == "no-more-sessions@openssh.com", nil)
+			accepted := req.Type == "keepalive@openssh.com" || req.Type == "no-more-sessions@openssh.com"
+			err := req.Reply(accepted, nil)
+			if req.Type == "keepalive@openssh.com" {
+				target.debugf("local SSH keepalive reply: %s", diagnosticResult(err))
+			}
 		}
 	}()
 	var wg sync.WaitGroup
@@ -49,6 +76,7 @@ func serve(ctx context.Context, raw net.Conn, cfg *ssh.ServerConfig, target targ
 		wg.Add(1)
 		go func() { defer wg.Done(); handleSession(ctx, ch, reqs, target) }()
 	}
+	target.debugf("local SSH transport ended: %s", diagnosticResult(conn.Wait()))
 	cancel()
 	wg.Wait()
 	return nil
@@ -61,11 +89,29 @@ type ptyRequest struct {
 }
 type windowRequest struct{ Columns, Rows, WidthPixels, HeightPixels uint32 }
 
-func dimensions(w windowRequest) (*pty.Winsize, error) {
-	if w.Rows == 0 || w.Columns == 0 || w.Rows > 65535 || w.Columns > 65535 || w.WidthPixels > 65535 || w.HeightPixels > 65535 {
+func dimensions(w windowRequest, previous *pty.Winsize) (*pty.Winsize, error) {
+	if w.Rows > 65535 || w.Columns > 65535 || w.WidthPixels > 65535 || w.HeightPixels > 65535 {
 		return nil, errors.New("invalid PTY dimensions")
 	}
-	return &pty.Winsize{Rows: uint16(w.Rows), Cols: uint16(w.Columns), X: uint16(w.WidthPixels), Y: uint16(w.HeightPixels)}, nil
+	// RFC 4254 section 6.2: zero dimensions mean unspecified. Retain the
+	// previous dimension, or use a usable initial character-size default.
+	size := pty.Winsize{Rows: 24, Cols: 80}
+	if previous != nil {
+		size = *previous
+	}
+	if w.Rows != 0 {
+		size.Rows = uint16(w.Rows)
+	}
+	if w.Columns != 0 {
+		size.Cols = uint16(w.Columns)
+	}
+	if w.WidthPixels != 0 {
+		size.X = uint16(w.WidthPixels)
+	}
+	if w.HeightPixels != 0 {
+		size.Y = uint16(w.HeightPixels)
+	}
+	return &size, nil
 }
 
 func handleSession(parent context.Context, ch ssh.Channel, requests <-chan *ssh.Request, target target) {
@@ -75,6 +121,7 @@ func handleSession(parent context.Context, ch ssh.Channel, requests <-chan *ssh.
 	var master, slave *os.File
 	var cmd *exec.Cmd
 	var terminal string
+	var windowSize *pty.Winsize
 	var done <-chan struct{}
 	env := []string{}
 	defer func() {
@@ -106,7 +153,7 @@ func handleSession(parent context.Context, ch ssh.Channel, requests <-chan *ssh.
 				if master != nil || cmd != nil || ssh.Unmarshal(req.Payload, &p) != nil || len(p.Term) > 256 || strings.ContainsRune(p.Term, 0) {
 					break
 				}
-				size, err := dimensions(windowRequest{p.Columns, p.Rows, p.WidthPixels, p.HeightPixels})
+				size, err := dimensions(windowRequest{p.Columns, p.Rows, p.WidthPixels, p.HeightPixels}, nil)
 				if err != nil {
 					break
 				}
@@ -128,13 +175,17 @@ func handleSession(parent context.Context, ch ssh.Channel, requests <-chan *ssh.
 					break
 				}
 				master, slave, terminal, accepted = m, s, p.Term, true
+				windowSize = size
 			case "window-change":
 				var w windowRequest
 				if master == nil || ssh.Unmarshal(req.Payload, &w) != nil {
 					break
 				}
-				size, err := dimensions(w)
+				size, err := dimensions(w, windowSize)
 				accepted = err == nil && pty.Setsize(master, size) == nil
+				if accepted {
+					windowSize = size
+				}
 			case "env":
 				var e struct{ Name, Value string }
 				if cmd != nil || ssh.Unmarshal(req.Payload, &e) != nil || len(e.Value) > 1024 || strings.ContainsRune(e.Value, 0) {
@@ -161,7 +212,8 @@ func handleSession(parent context.Context, ch ssh.Channel, requests <-chan *ssh.
 				slave = nil
 				finished := make(chan struct{})
 				done = finished
-				go runCommand(ctx, ch, master, cmd, finished)
+				target.debugf("local login process started: pid=%d", cmd.Process.Pid)
+				go runCommand(ctx, ch, master, cmd, finished, target)
 				accepted = true
 			case "signal":
 				var p struct{ Signal string }
@@ -205,7 +257,10 @@ func childEnvironment(terminal string, extra []string) []string {
 	env := []string{}
 	for _, value := range os.Environ() {
 		name, _, _ := strings.Cut(value, "=")
-		if name == "TERM" || name == "TMUX" || name == "TMUX_PANE" || name == "STY" || strings.HasPrefix(name, "SSH_") {
+		// Drop identifiers for the outer session, not local SSH facilities
+		// such as SSH_AUTH_SOCK, SSH_ASKPASS or hardware-key configuration.
+		switch name {
+		case "TERM", "TMUX", "TMUX_PANE", "STY", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "SSH_ORIGINAL_COMMAND", "SSH_USER_AUTH":
 			continue
 		}
 		env = append(env, value)
@@ -213,19 +268,29 @@ func childEnvironment(terminal string, extra []string) []string {
 	return append(append(env, "TERM="+terminal), extra...)
 }
 
-func runCommand(ctx context.Context, ch ssh.Channel, master *os.File, cmd *exec.Cmd, done chan<- struct{}) {
+func runCommand(ctx context.Context, ch ssh.Channel, master *os.File, cmd *exec.Cmd, done chan<- struct{}, target target) {
 	defer close(done)
 	exited := make(chan struct{})
 	inputDone := make(chan struct{})
 	outputDone := make(chan struct{})
-	go func() { _, _ = io.Copy(master, ch); close(inputDone) }()
-	go func() { _, _ = io.Copy(ch, master); close(outputDone) }()
+	go func() {
+		n, err := io.Copy(master, ch)
+		target.debugf("client-to-PTY forwarding ended: bytes=%d result=%s", n, diagnosticResult(err))
+		close(inputDone)
+	}()
+	go func() {
+		n, err := io.Copy(ch, master)
+		target.debugf("PTY-to-client forwarding ended: bytes=%d result=%s", n, diagnosticResult(err))
+		close(outputDone)
+	}()
 	cleanupDone := make(chan struct{})
 	go func() {
 		defer close(cleanupDone)
 		select {
 		case <-ctx.Done():
+			target.debugf("stopping local login process: session canceled")
 		case <-inputDone:
+			target.debugf("stopping local login process: client input closed")
 		case <-exited:
 			return
 		}
@@ -240,6 +305,7 @@ func runCommand(ctx context.Context, ch ssh.Channel, master *os.File, cmd *exec.
 	}()
 	err := cmd.Wait()
 	close(exited)
+	target.debugf("local login process exited: pid=%d result=%s", cmd.Process.Pid, diagnosticResult(err))
 	<-cleanupDone // No process signals may be sent after Wait completes.
 	// Drain normal output before reporting exit, with a bound for descendants
 	// that keep the slave PTY open after the configured command exits.

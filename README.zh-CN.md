@@ -156,9 +156,70 @@ Expect 或文件传输配置继续生效。现在执行 `tssh` 即可在原有�
 若使用不带文件传输处理的普通 SSH 命令，则可改为由 tssh 启用文件传输；
 确保只有一层处理协议即可。
 
+## Vim 与终端类型兼容
+
+适配器默认把客户端 PTY 请求的终端类型传给本地命令。在 tmux 内通常是
+`tmux-256color`。如果目标机器上的 Vim 报 `E437: terminal capability "cm" required`，
+表示 Vim 没能取得必需的光标定位能力；`tput colors` 返回 256 不能单独证明
+Vim 使用的终端能力描述完整。可先在目标会话验证：
+
+```sh
+TERM=xterm-256color vim file.txt
+```
+
+若需要为特定登录配置使用兼容终端类型，可在私有配置的命令前增加 `env`：
+
+```json
+{
+  "command": ["/usr/bin/env", "TERM=xterm-256color", "/usr/bin/ssh", "-tt", "user@server.example.com"]
+}
+```
+
+同样可包装原有跳板机登录命令，保留它的其他参数。这只影响该子进程，
+无需修改本机 tmux 的终端类型。若使用自动二跳，还可把登录指令写成
+`ExpectSendText1 TERM=xterm-256color ssh user@server.example.com\r`。
+配置更新后重连；已有会话使用上面的单次 Vim 命令。若仍报错，继续检查远端
+Vim 自身的配置及它使用的 termcap/terminfo 数据库。
+
+远端 shell 的启动脚本也可能根据 `TERM` 决定是否启用 `dircolors` 和
+`ls --color=auto`。只为一次 Vim 调用修改 `TERM` 不会重新运行 shell 启动脚本，
+也不会补上当前会话的 `ls` 别名；请重连后用 `type ls` 比较。ANSI 颜色能够显示，
+不等于 shell 已启用默认颜色。
+
+## 保活与断线排查
+
+生成的配置对本机 stdio 连接设置 `ServerAliveInterval 0`，请放在宽泛的
+`Host *` 默认配置之前。tssh 0.1.26 的 `ProxyCommand` 路径没有刷新保活接收
+时间，因此即使适配器正常回复、终端持续输出，也可能误报保活超时。
+该设置只关闭本机这一段的计时器，进程退出或管道关闭仍会结束连接；
+本地命令及第二跳 SSH 的网络保活不受影响。
+
+适配器会回复客户端的 `keepalive@openssh.com` 请求，但这个保活只覆盖
+`tssh → 本机适配器`。适配器没有空闲断线计时器。本地命令连接跳板机、
+以及跳板机上启动的第二跳 SSH，分别需要配置自己的保活。例如对普通 SSH 使用：
+
+```sh
+ssh -o ServerAliveInterval=20 -o ServerAliveCountMax=5 user@server.example.com
+```
+
+对于包装 SSH 的本地命令，按其文档设置透传选项。不要向终端定时发送空格或回车
+模拟保活，这会干扰 Vim、粘贴和文件传输。SSH 保活不能阻止服务器主动执行的
+会话到期或登出策略。
+
+在适配器的 `ProxyCommand` 参数中加入 `--debug-log '/绝对路径/diagnostics.log'`
+可记录连接生命周期、子进程退出、双向转发结束的原因及字节计数。
+新日志文件的权限为 0600，父目录需已存在。复用已有文件前请检查文件权限。
+日志只记录错误类别，省略对端提供的错误原文、终端正文、命令参数、环境变量和凭据。多个连接的日志按适配器进程编号区分，文件以追加模式写入。
+排查完后移除该参数即可关闭日志。`--debug` 改为输出到标准错误，调试交互式
+应用时优先使用日志文件，避免诊断消息干扰画面。
+
 ## 支持范围
 
 - 支持交互式 PTY、窗口缩放、输入输出、退出状态和断线后本地进程清理。
+- 客户端暂未取得窗口尺寸时使用 80×24；后续尺寸请求中的 0 表示未指定，
+  保留对应已有尺寸，支持只更新宽度或高度。
+- 保留本机 `SSH_AUTH_SOCK`，供本地登录命令使用已有 ssh-agent；
+  仍不支持 SSH 客户端请求的 agent 转发。
 - 不支持远程 exec、SFTP/SCP、端口转发、agent 转发或 X11，不能代替完整 SSH
   服务供 VS Code Remote SSH 等使用。
 - 每个目标只执行私有配置中固定的命令，拒绝远端传来的任意命令。

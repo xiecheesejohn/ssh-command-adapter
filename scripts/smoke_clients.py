@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import shlex
 import shutil
 import signal
 import struct
@@ -41,7 +42,7 @@ while True:
 '''
 
 
-def check_client(name, args, state, auto_login=False, no_client_auth=False, destination="command-shell"):
+def check_client(name, args, state, auto_login=False, no_client_auth=False, destination="command-shell", idle_seconds=0):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     proc = subprocess.Popen(
@@ -66,6 +67,10 @@ def check_client(name, args, state, auto_login=False, no_client_auth=False, dest
         if auto_login:
             expect(b"AUTOLOGIN_OK")
         expect(b"SIZE=24x80")
+        if idle_seconds:
+            time.sleep(idle_seconds)
+            if proc.poll() is not None:
+                raise RuntimeError(f"{name}: disconnected during the local keepalive regression check")
         for rows, cols in [(40, 120), (17, 63)]:
             fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
             os.kill(proc.pid, signal.SIGWINCH)
@@ -91,6 +96,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapter", default="bin/ssh-command-adapter")
     parser.add_argument("--install", action="store_true", help="also test source installation into a temporary PATH directory")
+    parser.add_argument("--diagnostics", action="store_true", help="also check private lifecycle diagnostics")
     args = parser.parse_args()
     adapter = Path(args.adapter).resolve()
     with tempfile.TemporaryDirectory(prefix="adapter-client-smoke-") as tmp:
@@ -112,6 +118,18 @@ def main():
         # Include spaces to exercise quoting in both client configuration parsers.
         state = root / "private state"
         subprocess.run([str(adapter), "init", "--dir", str(state)], check=True, capture_output=True)
+        # Reproduce user-wide keepalive defaults. tssh 0.1.26 fails to track
+        # received traffic through ProxyCommand and otherwise disconnects here
+        # despite the adapter successfully replying to its keepalive requests.
+        ssh_config = state / "ssh_config"
+        ssh_config.write_text(ssh_config.read_text() +
+            "\nHost *\n    ServerAliveInterval 1\n    ServerAliveCountMax 2\n",
+            encoding="utf-8")
+        diagnostic_log = state / "diagnostics.log"
+        if args.diagnostics:
+            ssh_config.write_text(ssh_config.read_text().replace(
+                "--stdio", "--stdio --debug-log " + shlex.quote(str(diagnostic_log))
+            ), encoding="utf-8")
         helper = root / "terminal.py"
         helper.write_text(HELPER, encoding="utf-8")
         config_path = state / "config.json"
@@ -121,7 +139,7 @@ def main():
         clients = [("OpenSSH", shutil.which("ssh"), ["-tt"]), ("tssh", shutil.which("tssh"), [])]
         for name, command, extra in clients:
             if command:
-                check_client(name, [command] + extra, state)
+                check_client(name, [command] + extra, state, idle_seconds=3.2 if name == "tssh" else 0)
             else:
                 print(f"{name}: skipped (not installed)")
         ssh_config = state / "ssh_config"
@@ -162,6 +180,15 @@ def main():
             check_client("tssh", [tssh], state, auto_login=True, no_client_auth=True, destination="root@server.example.com")
             print("Explicit destination username root with shared local profile PASS")
             print("Wildcard hostname expansion and pinned local host key PASS")
+        if args.diagnostics:
+            diagnostics = diagnostic_log.read_text()
+            if "local login process exited" not in diagnostics:
+                raise RuntimeError("missing process exit diagnostic")
+            if any(content in diagnostics for content in ("AUTOLOGIN_OK", "SIZE=", "finish", "ssh root@")):
+                raise RuntimeError("diagnostics contain terminal content")
+            if diagnostic_log.stat().st_mode & 0o777 != 0o600:
+                raise RuntimeError("diagnostic log is not private")
+            print("Private lifecycle log without terminal content PASS")
 
 
 if __name__ == "__main__":
