@@ -1,0 +1,7 @@
+{
+  "command-shell": {
+    "prompt": "gateway$",
+    "user": "user",
+    "host": "server.example.com"
+  }
+}

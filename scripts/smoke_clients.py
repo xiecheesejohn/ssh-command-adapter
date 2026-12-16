@@ -189,6 +189,8 @@ def main():
             if diagnostic_log.stat().st_mode & 0o777 != 0o600:
                 raise RuntimeError("diagnostic log is not private")
             print("Private lifecycle log without terminal content PASS")
+        subprocess.run([sys.executable, str(Path(__file__).with_name("smoke_exec.py")),
+                        "--adapter", str(adapter)], check=True)
 
 
 if __name__ == "__main__":

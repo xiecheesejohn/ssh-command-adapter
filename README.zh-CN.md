@@ -121,6 +121,44 @@ Expect 或文件传输配置继续生效。现在执行 `tssh` 即可在原有�
 处理。见[通配示例](examples/ssh_config.wildcard.macos)。普通 OpenSSH 不执行 tssh
 的自动二跳指令，该配置也不适用于 SSH exec、端口转发等非交互用途。
 
+## 通过跳板机执行单条命令
+
+可选的[客户端脚本](scripts/tssh_exec.py)打开跳板机终端，在第二跳使用
+`ssh -T` 执行命令。Go 适配器仍拒绝 SSH 协议的 `exec` 请求，安装和交互登录方式保持不变。
+
+1. 按上文配置一个只登录跳板机的 SSH 别名。跳板机需要支持带 shell 引号的
+   `ssh -T user@host command`，并且第二跳能在无需终端输入的情况下完成认证。
+   请使用可信的跳板机并保留 SSH 主机校验。
+2. 将[示例配置](examples/exec.example.json)复制到仓库外的
+   `~/.config/ssh-command-adapter/exec.json`。如设置了 `XDG_CONFIG_HOME`，
+   则使用该目录下的 `ssh-command-adapter/exec.json`。键名必须与 SSH 别名一致。
+   `prompt` 填写独占一行的跳板机提示符原文，`host`、`user` 填写目标机真实主机名和登录用户。
+3. 在项目目录执行以下命令。需要 `tssh --exec` 写法时，可以在当前 Bash 或 Zsh 中设置别名。
+
+```sh
+scripts/tssh-with-exec --exec command-shell 'hostname && id -un'
+scripts/tssh-with-exec --exec --timeout 30 command-shell 'df -h | head'
+scripts/tssh-with-exec --exec --client ssh command-shell printf '%s\n' 'a b'
+
+adapter_runner="$PWD/scripts/tssh-with-exec"
+alias tssh='"$adapter_runner"'
+tssh --exec command-shell 'pwd'
+```
+
+请保留包装脚本原名，确保 PATH 能找到原版 tssh。其他参数原样转交给 tssh。
+自动化任务可用脚本绝对路径，或执行 `python3 scripts/tssh_exec.py command-shell 'pwd'`。
+在别名前加 `--config 文件` 指定私有配置，或加 `-F 文件` 指定外层 SSH 配置。
+
+本机和目标机都需要 Python 3.8 以上版本，目标机还需要 Bash。脚本仅对本次连接关闭
+tssh 自动二跳，在目标机校验主机名与当前用户后才执行命令。校验可以发现误连，认证及
+主机信任仍由跳板机和 SSH 负责。跳板机可以看到命令，历史记录、审计日志和进程参数中也可能出现命令内容，请勿传入密钥或密码。
+
+单个字符串按 Bash 命令执行，多个参数各自保留字面值。标准输入关闭。
+编码后的整行请求连同辅助代码最多 16000 字节，跳板机可能有更低限制。
+脚本分别返回标准输出、错误输出和远端退出码。登录最多等待 60 秒，命令默认限时
+180 秒。超时返回 124，结果缺失或无效返回 255，命令本身也可能返回这两个值。
+连接中断时，重试写操作前请先核实执行结果。
+
 ## 可选：省略本机客户端密钥认证
 
 `--stdio` 通过客户端与它启动的适配器之间的私有管道通信，没有监听网络端口。

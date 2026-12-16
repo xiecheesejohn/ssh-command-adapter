@@ -1,0 +1,12 @@
+#!/bin/sh
+# Optional front end. Keep this filename so PATH still resolves the real tssh.
+set -eu
+case "$0" in
+    tssh|*/tssh) echo 'Keep the name tssh-with-exec to avoid recursion' >&2; exit 2 ;;
+esac
+if [ "${1-}" = "--exec" ]; then
+    shift
+    script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    exec python3 "$script_dir/tssh_exec.py" "$@"
+fi
+exec tssh "$@"
